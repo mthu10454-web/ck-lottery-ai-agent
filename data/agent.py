@@ -1,205 +1,210 @@
-import os
-import sys
 import csv
-from pathlib import Path
+import os
+from collections import Counter
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 import requests
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+BASE_DIR = Path(__file__).resolve().parent
+CSV_PATH = BASE_DIR / "results.csv"
 
-from data.summary import build_summary, load_results
+FETCH_URL = os.getenv("FETCH_URL", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-CSV_PATH = "data/results.csv"
-FETCH_URL = os.environ.get("LOTTERY_SOURCE_URL", "").strip()
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-
-# Thai time (+07:00) helper
-TH_TZ = timezone(timedelta(hours=7))
+TZ_PLUS_7 = timezone(timedelta(hours=7))
 
 
-def derive_size(number_str: str, raw_size: str = "") -> str:
-    """
-    raw_size တွင် B / S (သို့မဟုတ် Big / Small) ပါလျှင် ယူမည်။
-    မပါပါက ထွက်ဂဏန်း (0-9) ကို ကြည့်ပြီး 5 နှင့်အထက်ဆို 'B'၊ 5 အောက်ဆို 'S' ဟု အလိုအလျောက် တွက်မည်။
-    """
-    s = str(raw_size or "").strip().upper()
-    if s in ("B", "BIG"):
-        return "B"
-    if s in ("S", "SMALL"):
-        return "S"
-
-    digits = "".join(ch for ch in str(number_str) if ch.isdigit())
-    if digits:
-        val = int(digits[-1])
-        return "B" if val >= 5 else "S"
-    return "S"
+def now_str() -> str:
+    return datetime.now(TZ_PLUS_7).strftime("%Y-%m-%d %H:%M:%S %z")
 
 
-def ensure_csv_exists(path: str) -> None:
-    folder = os.path.dirname(path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    if not os.path.exists(path):
-        with open(path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["period", "number", "size"])
+def classify_size(num: int) -> str:
+    return "B" if num >= 5 else "S"
 
 
-def load_existing_periods(path: str) -> set[str]:
-    existing = set()
-    if not os.path.exists(path):
-        return existing
-    with open(path, "r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            p = str(row.get("period") or row.get("round") or "").strip()
-            if p:
-                existing.add(p)
-    return existing
-
-
-def fetch_latest_records(url: str) -> list[dict]:
-    """
-    API သို့မဟုတ် Website မှ ရလဒ်များကို ယူ၍
-    [{"period": "20261213100020233", "number": "5", "size": "B"}, ...] ပုံစံ ပြန်ပေးမည်။
-    """
-    if not url:
-        print("LOTTERY_SOURCE_URL is not set. Skipping remote fetch.")
+def load_results(csv_path: Path) -> list[dict]:
+    if not csv_path.exists():
         return []
+    rows = []
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            period = str(r.get("period", "")).strip()
+            if not period:
+                continue
+            try:
+                number = int(str(r.get("number", "")).strip())
+            except ValueError:
+                continue
+            size = str(r.get("size", "")).strip().upper() or classify_size(number)
+            rows.append({"period": period, "number": number, "size": size})
+    return rows
 
-    resp = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
-    resp.raise_for_status()
 
-    content_type = resp.headers.get("Content-Type", "").lower()
-
-    # Case A: JSON API response
-    if "application/json" in content_type or resp.text.strip().startswith(("{", "[")):
-        payload = resp.json()
-        items = payload.get("data") if isinstance(payload, dict) else payload
-        records = []
-        if isinstance(items, list):
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                period_id = str(
-                    item.get("period")
-                    or item.get("round")
-                    or item.get("issue")
-                    or item.get("id")
-                    or ""
-                ).strip()
-                number = str(
-                    item.get("number")
-                    or item.get("result")
-                    or item.get("win_number")
-                    or ""
-                ).strip()
-                raw_size = str(
-                    item.get("size")
-                    or item.get("bs")
-                    or item.get("big_small")
-                    or ""
-                ).strip()
-
-                if period_id and number:
-                    records.append({
-                        "period": period_id,
-                        "number": number,
-                        "size": derive_size(number, raw_size),
-                    })
-        return records
-
-    # Case B: HTML Website table fallback
-    from bs4 import BeautifulSoup
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    records = []
-    for tr in soup.select("table tr"):
-        cols = [td.get_text(strip=True) for td in tr.find_all(["td", "th"])]
-        if len(cols) >= 2 and cols[0].isdigit():
-            period_id = cols[0]
-            number = cols[1]
-            raw_size = cols[2] if len(cols) >= 3 else ""
-            records.append({
-                "period": period_id,
-                "number": number,
-                "size": derive_size(number, raw_size),
+def save_results(csv_path: Path, rows: list[dict]) -> None:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    with csv_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["period", "number", "size"])
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({
+                "period": str(r["period"]),
+                "number": int(r["number"]),
+                "size": str(r["size"]),
             })
-    return records
 
 
-def append_new_records(path: str, records: list[dict]) -> int:
-    existing_periods = load_existing_periods(path)
-    new_rows = []
-
-    for rec in records:
-        p = str(rec.get("period", "")).strip()
-        n = str(rec.get("number", "")).strip()
-        s = derive_size(n, str(rec.get("size", "")).strip())
-
-        if p and n and p not in existing_periods:
-            new_rows.append([p, n, s])
-            existing_periods.add(p)
-
-    if new_rows:
-        with open(path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerows(new_rows)
-
-    return len(new_rows)
-
-
-def send_telegram_message(message: str) -> None:
+def extract_records(payload: object) -> list[dict]:
     """
-    TELEGRAM_BOT_TOKEN နှင့် TELEGRAM_CHAT_ID ကို အသုံးပြု၍ Telegram သို့ message ပို့မည်။
+    API response ထဲက list/records ကို ယူပြီး {"period", "number", "size"} ပုံစံ ပြောင်းသည်။
+    Source API response structure ပြောင်းရင် ဒီ function ကို ညှိနိုင်သည်။
     """
+    raw_items = []
+    if isinstance(payload, list):
+        raw_items = payload
+    elif isinstance(payload, dict):
+        for key in ("list", "records", "items", "rows", "data"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                raw_items = val
+                break
+            if isinstance(val, dict):
+                for sub_key in ("list", "records", "items", "rows"):
+                    if isinstance(val.get(sub_key), list):
+                        raw_items = val[sub_key]
+                        break
+                if raw_items:
+                    break
+
+    parsed = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        period = (
+            item.get("period")
+            or item.get("issueNumber")
+            or item.get("issue")
+            or item.get("expect")
+            or item.get("draw_id")
+        )
+        number_raw = (
+            item.get("number")
+            if item.get("number") is not None
+            else item.get("openCode")
+            if item.get("openCode") is not None
+            else item.get("code")
+        )
+        if period is None or number_raw is None:
+            continue
+
+        # ဂဏန်းတစ်လုံး (သို့မဟုတ် comma/string ထဲက နောက်ဆုံးဂဏန်း) ကို ယူသည်
+        digits = "".join(ch for ch in str(number_raw) if ch.isdigit())
+        if not digits:
+            continue
+        number = int(digits[-1])
+        size = str(item.get("size") or classify_size(number)).strip().upper()
+        if size not in ("B", "S"):
+            size = classify_size(number)
+
+        parsed.append({
+            "period": str(period).strip(),
+            "number": number,
+            "size": size,
+        })
+
+    # Period အစဉ်အတိုင်း (အဟောင်း -> အသစ်) စီသည်
+    parsed.sort(key=lambda x: x["period"])
+    return parsed
+
+
+def fetch_records() -> list[dict]:
+    if not FETCH_URL:
+        raise RuntimeError("FETCH_URL environment variable is not set.")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+    }
+    resp = requests.get(FETCH_URL, headers=headers, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    return extract_records(data)
+
+
+def build_summary(rows: list[dict], recent: int = 20) -> str:
+    total = len(rows)
+    if total == 0:
+        return "=== RESULTS SUMMARY ===\nTotal records : 0"
+
+    latest = rows[-1]
+    last_n = rows[-recent:]
+    b_count = sum(1 for r in last_n if r["size"] == "B")
+    s_count = sum(1 for r in last_n if r["size"] == "S")
+    n_len = len(last_n)
+    b_pct = (b_count / n_len) * 100
+    s_pct = (s_count / n_len) * 100
+
+    # Streak calculation
+    streak_size = latest["size"]
+    streak_count = 0
+    for r in reversed(rows):
+        if r["size"] == streak_size:
+            streak_count += 1
+        else:
+            break
+
+    num_counts = Counter(r["number"] for r in last_n)
+    top_nums = ", ".join(f"{num}({cnt}x)" for num, cnt in num_counts.most_common(5))
+
+    return "\n".join([
+        "=== RESULTS SUMMARY ===",
+        f"Total records : {total}",
+        f"Latest period : {latest['period']} | Number: {latest['number']} | Size: {latest['size']}",
+        f"Last {n_len} draws : B={b_count} ({b_pct:.1f}%) | S={s_count} ({s_pct:.1f}%)",
+        f"Current streak: {streak_size} x {streak_count}",
+        f"Top numbers (last {n_len}): {top_nums}",
+    ])
+
+
+def send_telegram_message(text: str) -> None:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set. Skipping Telegram send.")
+        print("Telegram credentials missing. Skipping Telegram send.")
         return
-
-    text = (message or "").strip()
-    if not text:
-        print("Summary message is empty. Skipping Telegram send.")
-        return
-
-    # Telegram message limit is 4096 chars
-    if len(text) > 4000:
-        text = text[:4000] + "\n..."
-
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
-        "disable_web_page_preview": True,
     }
-
-    try:
-        resp = requests.post(url, data=payload, timeout=20)
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get("ok"):
-            print("Telegram message sent successfully.")
-        else:
-            print(f"Telegram API error: {data}")
-    except Exception as e:
-        print(f"Failed to send Telegram message: {e}")
+    resp = requests.post(url, json=payload, timeout=15)
+    resp.raise_for_status()
+    print("Telegram message sent successfully.")
 
 
 def main() -> None:
-    ensure_csv_exists(CSV_PATH)
-    records = fetch_latest_records(FETCH_URL)
-    added_count = append_new_records(CSV_PATH, records)
-    now_th = datetime.now(TH_TZ).strftime("%Y-%m-%d %H:%M:%S +07:00")
-    print(f"[{now_th}] Fetched {len(records)} records. Added {added_count} new rows to {CSV_PATH}.")
-    print()
+    existing_rows = load_results(CSV_PATH)
+    existing_periods = {r["period"] for r in existing_rows}
 
-    summary_text = build_summary(load_results(), recent_n=20)
+    fetched = fetch_records()
+    new_rows = []
+    for item in fetched:
+        if item["period"] not in existing_periods:
+            new_rows.append(item)
+            existing_periods.add(item["period"])
+
+    new_count = len(new_rows)
+    if new_count > 0:
+        all_rows = existing_rows + new_rows
+        save_results(CSV_PATH, all_rows)
+        rows_for_summary = all_rows
+    else:
+        rows_for_summary = existing_rows
+
+    print(f"[{now_str()}] Fetched {len(fetched)} records. Added {new_count} new rows to data/results.csv.")
+    print("")
+    summary_text = build_summary(rows_for_summary, recent=20)
     print(summary_text)
 
-    if added_count > 0:
+    if new_count > 0:
         send_telegram_message(summary_text)
     else:
         print("No new rows added. Skipping Telegram notification.")
