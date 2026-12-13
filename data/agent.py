@@ -7,6 +7,8 @@ from data.summary import build_summary, load_results
 
 CSV_PATH = "data/results.csv"
 FETCH_URL = os.environ.get("LOTTERY_SOURCE_URL", "").strip()
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 # Thai time (+07:00) helper
 TH_TZ = timezone(timedelta(hours=7))
@@ -142,6 +144,42 @@ def append_new_records(path: str, records: list[dict]) -> int:
     return len(new_rows)
 
 
+def send_telegram_message(message: str) -> None:
+    """
+    TELEGRAM_BOT_TOKEN နှင့် TELEGRAM_CHAT_ID ကို အသုံးပြု၍ Telegram သို့ message ပို့မည်။
+    """
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set. Skipping Telegram send.")
+        return
+
+    text = (message or "").strip()
+    if not text:
+        print("Summary message is empty. Skipping Telegram send.")
+        return
+
+    # Telegram message limit is 4096 chars
+    if len(text) > 4000:
+        text = text[:4000] + "\n..."
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+
+    try:
+        resp = requests.post(url, data=payload, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("ok"):
+            print("Telegram message sent successfully.")
+        else:
+            print(f"Telegram API error: {data}")
+    except Exception as e:
+        print(f"Failed to send Telegram message: {e}")
+
+
 def main() -> None:
     ensure_csv_exists(CSV_PATH)
     records = fetch_latest_records(FETCH_URL)
@@ -149,9 +187,11 @@ def main() -> None:
     now_th = datetime.now(TH_TZ).strftime("%Y-%m-%d %H:%M:%S +07:00")
     print(f"[{now_th}] Fetched {len(records)} records. Added {added_count} new rows to {CSV_PATH}.")
     print()
-    print(build_summary(load_results(), recent_n=20))
+
+    summary_text = build_summary(load_results(), recent_n=20)
+    print(summary_text)
+    send_telegram_message(summary_text)
 
 
 if __name__ == "__main__":
     main()
-
