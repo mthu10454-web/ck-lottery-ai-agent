@@ -6,14 +6,15 @@ CSV_PATH = Path(__file__).resolve().parent / "results.csv"
 
 
 def load_results(csv_path: Path = CSV_PATH) -> list[dict[str, str]]:
-    if not csv_path.exists():
+    path = Path(csv_path)
+    if not path.exists():
         return []
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
+    with path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
-        rows = []
+        rows: list[dict[str, str]] = []
         for row in reader:
-            period = (row.get("period") or "").strip()
-            number = (row.get("number") or "").strip()
+            period = (row.get("period") or row.get("round") or "").strip()
+            number = (row.get("number") or row.get("result") or "").strip()
             size = (row.get("size") or "").strip().upper()
             if period and number:
                 rows.append({"period": period, "number": number, "size": size})
@@ -27,24 +28,23 @@ def build_summary(rows: list[dict[str, str]], recent_n: int = 20) -> str:
     total = len(rows)
     latest = rows[-1]
     recent = rows[-recent_n:] if total >= recent_n else rows
+    recent_len = len(recent)
 
     size_counts = Counter(r["size"] for r in recent if r["size"])
-    recent_len = len(recent)
     b_count = size_counts.get("B", 0)
     s_count = size_counts.get("S", 0)
     b_pct = (b_count / recent_len * 100) if recent_len else 0.0
     s_pct = (s_count / recent_len * 100) if recent_len else 0.0
 
-    # Last consecutive size streak
-    last_size = latest["size"]
+    last_size = latest.get("size", "")
     streak = 0
     for r in reversed(rows):
-        if r["size"] == last_size and last_size:
+        if last_size and r.get("size") == last_size:
             streak += 1
         else:
             break
 
-    num_counts = Counter(r["number"] for r in recent)
+    num_counts = Counter(r["number"] for r in recent if r.get("number"))
     top_numbers = ", ".join(
         f"{num}({cnt}x)" for num, cnt in num_counts.most_common(5)
     )
@@ -52,7 +52,7 @@ def build_summary(rows: list[dict[str, str]], recent_n: int = 20) -> str:
     lines = [
         "=== RESULTS SUMMARY ===",
         f"Total records : {total}",
-        f"Latest period : {latest['period']} | Number: {latest['number']} | Size: {latest['size'] or '-'}",
+        f"Latest period : {latest['period']} | Number: {latest['number']} | Size: {latest.get('size') or '-'}",
         f"Last {recent_len} draws : B={b_count} ({b_pct:.1f}%) | S={s_count} ({s_pct:.1f}%)",
         f"Current streak: {last_size or '-'} x {streak}",
         f"Top numbers (last {recent_len}): {top_numbers or '-'}",
@@ -61,10 +61,9 @@ def build_summary(rows: list[dict[str, str]], recent_n: int = 20) -> str:
 
 
 def main() -> None:
-    rows = load_results()
+    rows = load_results(CSV_PATH)
     print(build_summary(rows, recent_n=20))
 
 
 if __name__ == "__main__":
     main()
-
