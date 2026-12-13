@@ -1,7 +1,13 @@
 import os
+import sys
 import csv
-import requests
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
+import requests
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 from data.summary import build_summary, load_results
 
@@ -33,7 +39,9 @@ def derive_size(number_str: str, raw_size: str = "") -> str:
 
 
 def ensure_csv_exists(path: str) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
     if not os.path.exists(path):
         with open(path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
