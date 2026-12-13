@@ -198,11 +198,7 @@ def main() -> None:
 
     summary_text = build_summary(load_results(), recent_n=20)
     print(summary_text)
-
-    if added_count > 0:
-        send_telegram_message(summary_text)
-    else:
-        print("No new rows added. Skipping Telegram notification.")
+    send_telegram_message(summary_text)
 
 
 if __name__ == "__main__":
