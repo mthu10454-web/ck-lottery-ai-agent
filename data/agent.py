@@ -3,6 +3,8 @@ import csv
 import requests
 from datetime import datetime, timezone, timedelta
 
+from data.summary import build_summary, load_results
+
 CSV_PATH = "data/results.csv"
 FETCH_URL = os.environ.get("LOTTERY_SOURCE_URL", "").strip()
 
@@ -38,6 +40,8 @@ def ensure_csv_exists(path: str) -> None:
 
 def load_existing_periods(path: str) -> set[str]:
     existing = set()
+    if not os.path.exists(path):
+        return existing
     with open(path, "r", newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -142,9 +146,12 @@ def main() -> None:
     ensure_csv_exists(CSV_PATH)
     records = fetch_latest_records(FETCH_URL)
     added_count = append_new_records(CSV_PATH, records)
-    print(f"Fetched {len(records)} records. Added {added_count} new rows to {CSV_PATH}.")
+    now_th = datetime.now(TH_TZ).strftime("%Y-%m-%d %H:%M:%S +07:00")
+    print(f"[{now_th}] Fetched {len(records)} records. Added {added_count} new rows to {CSV_PATH}.")
+    print()
+    print(build_summary(load_results(), recent_n=20))
 
 
 if __name__ == "__main__":
     main()
-    
+
