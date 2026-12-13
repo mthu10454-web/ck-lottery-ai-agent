@@ -1,67 +1,150 @@
 import os
-import pandas as pd
+import csv
 import requests
+from datetime import datetime, timezone, timedelta
 
-# 1. Load CSV data (period, number, size)
-df = pd.read_csv("data/results.csv", dtype={"period": str, "number": str, "size": str})
-df["number"] = df["number"].str.strip()
-df["size"] = df["size"].str.strip().str.upper()
+CSV_PATH = "data/results.csv"
+FETCH_URL = os.environ.get("LOTTERY_SOURCE_URL", "").strip()
 
-# 2. Analyze Number frequency & Big/Small (B/S) ratio
-num_freq = df["number"].value_counts()
-hot_numbers = num_freq.head(3).to_dict()
-cold_numbers = num_freq.tail(3).to_dict()
+# Thai time (+07:00) helper
+TH_TZ = timezone(timedelta(hours=7))
 
-size_freq = df["size"].value_counts().to_dict()
-recent_10 = df.tail(10)[["period", "number", "size"]].to_dict(orient="records")
 
-prompt = f"""
-သင်သည် WinGo / Lottery Data Analysis AI Agent ဖြစ်သည်။
-အောက်ပါ historical data များကို ခွဲခြမ်းစိတ်ဖြာပြီး နောက်တစ်ကြိမ်အတွက် ဖြစ်နိုင်ခြေအများဆုံး Size (B သို့မဟုတ် S) နှင့် ဂဏန်း (၂) ခုကို အကြောင်းပြချက်တိုတိုနှင့်အတူ အကြံပြုပေးပါ။
+def derive_size(number_str: str, raw_size: str = "") -> str:
+    """
+    raw_size တွင် B / S (သို့မဟုတ် Big / Small) ပါလျှင် ယူမည်။
+    မပါပါက ထွက်ဂဏန်း (0-9) ကို ကြည့်ပြီး 5 နှင့်အထက်ဆို 'B'၊ 5 အောက်ဆို 'S' ဟု အလိုအလျောက် တွက်မည်။
+    """
+    s = str(raw_size or "").strip().upper()
+    if s in ("B", "BIG"):
+        return "B"
+    if s in ("S", "SMALL"):
+        return "S"
 
-- စုစုပေါင်း Record အရေအတွက်: {len(df)}
-- Big / Small (B/S) စုစုပေါင်း အရေအတွက်: {size_freq}
-- အထွက်အများဆုံး ဂဏန်းများ (Hot): {hot_numbers}
-- အထွက်အနည်းဆုံး ဂဏန်းများ (Cold): {cold_numbers}
-- နောက်ဆုံး (၁၀) ကြိမ် မှတ်တမ်း: {recent_10}
+    digits = "".join(ch for ch in str(number_str) if ch.isdigit())
+    if digits:
+        val = int(digits[-1])
+        return "B" if val >= 5 else "S"
+    return "S"
 
-မှတ်ချက်: ဤခန့်မှန်းချက်သည် ယခင်ဒေတာများပေါ် အခြေခံ၍ ဖြစ်နိုင်ခြေကိုသာ တွက်ချက်ခြင်းဖြစ်ပြီး ၁၀၀% အာမမခံနိုင်ကြောင်း သတိပေးချက် တစ်ကြောင်း ထည့်ပေးပါ။
-"""
 
-# 3. Call Gemini API
-api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+def ensure_csv_exists(path: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if not os.path.exists(path):
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["period", "number", "size"])
 
-payload = {
-    "contents": [{"parts": [{"text": prompt}]}]
-}
 
-res = requests.post(url, json=payload, timeout=30)
-data = res.json()
+def load_existing_periods(path: str) -> set[str]:
+    existing = set()
+    with open(path, "r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            p = str(row.get("period") or row.get("round") or "").strip()
+            if p:
+                existing.add(p)
+    return existing
 
-try:
-    ai_output = data["candidates"][0]["content"]["parts"][0]["text"]
-except Exception:
-    ai_output = f"Gemini API Error: {data}"
 
-header = f"📊 *AI Agent Auto Analysis ({len(df)} rounds)*\n\n"
-final_message = header + ai_output
+def fetch_latest_records(url: str) -> list[dict]:
+    """
+    API သို့မဟုတ် Website မှ ရလဒ်များကို ယူ၍
+    [{"period": "20261213100020233", "number": "5", "size": "B"}, ...] ပုံစံ ပြန်ပေးမည်။
+    """
+    if not url:
+        print("LOTTERY_SOURCE_URL is not set. Skipping remote fetch.")
+        return []
 
-print(final_message)
+    resp = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    resp.raise_for_status()
 
-# 4. Send report to Telegram (Personal or Group Chat ID)
-tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
-tg_chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+    content_type = resp.headers.get("Content-Type", "").lower()
 
-if tg_token and tg_chat_id:
-    tg_url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
-    tg_payload = {
-        "chat_id": tg_chat_id,
-        "text": final_message[:4000],
-        "parse_mode": "Markdown"
-    }
-    tg_res = requests.post(tg_url, json=tg_payload, timeout=20)
-    if tg_res.status_code != 200:
-        # Markdown parse error ဖြစ်ပါက plain text အဖြစ် ပြန်ပို့မည်
-        requests.post(tg_url, json={"chat_id": tg_chat_id, "text": final_message[:4000]}, timeout=20)
-  
+    # Case A: JSON API response
+    if "application/json" in content_type or resp.text.strip().startswith(("{", "[")):
+        payload = resp.json()
+        items = payload.get("data") if isinstance(payload, dict) else payload
+        records = []
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                period_id = str(
+                    item.get("period")
+                    or item.get("round")
+                    or item.get("issue")
+                    or item.get("id")
+                    or ""
+                ).strip()
+                number = str(
+                    item.get("number")
+                    or item.get("result")
+                    or item.get("win_number")
+                    or ""
+                ).strip()
+                raw_size = str(
+                    item.get("size")
+                    or item.get("bs")
+                    or item.get("big_small")
+                    or ""
+                ).strip()
+
+                if period_id and number:
+                    records.append({
+                        "period": period_id,
+                        "number": number,
+                        "size": derive_size(number, raw_size),
+                    })
+        return records
+
+    # Case B: HTML Website table fallback
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    records = []
+    for tr in soup.select("table tr"):
+        cols = [td.get_text(strip=True) for td in tr.find_all(["td", "th"])]
+        if len(cols) >= 2 and cols[0].isdigit():
+            period_id = cols[0]
+            number = cols[1]
+            raw_size = cols[2] if len(cols) >= 3 else ""
+            records.append({
+                "period": period_id,
+                "number": number,
+                "size": derive_size(number, raw_size),
+            })
+    return records
+
+
+def append_new_records(path: str, records: list[dict]) -> int:
+    existing_periods = load_existing_periods(path)
+    new_rows = []
+
+    for rec in records:
+        p = str(rec.get("period", "")).strip()
+        n = str(rec.get("number", "")).strip()
+        s = derive_size(n, str(rec.get("size", "")).strip())
+
+        if p and n and p not in existing_periods:
+            new_rows.append([p, n, s])
+            existing_periods.add(p)
+
+    if new_rows:
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerows(new_rows)
+
+    return len(new_rows)
+
+
+def main() -> None:
+    ensure_csv_exists(CSV_PATH)
+    records = fetch_latest_records(FETCH_URL)
+    added_count = append_new_records(CSV_PATH, records)
+    print(f"Fetched {len(records)} records. Added {added_count} new rows to {CSV_PATH}.")
+
+
+if __name__ == "__main__":
+    main()
+    
